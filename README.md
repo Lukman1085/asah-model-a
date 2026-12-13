@@ -4,7 +4,7 @@
 > **Baca dulu sebelum mengubah folder ini atau melakukan push ke `main`.**
 > - Repo ini **hanya untuk deploy**. Sumber kebenaran kode, notebook, dataset dan kontrak API adalah folder `model/sentra_kas_model_a/` di repo `sentra-kas`. Ubah kode di sana dulu (beserta testnya), lalu salin file service ke repo ini. Jangan mengubah repo ini sendirian, supaya kedua salinan tidak berbeda.
 > - Ubah `main.py`, `genai_insight.py`, `sentra_features.py`, `requirements.txt` dan `Dockerfile` **langsung di file-nya**, lalu jalankan `pytest test_api.py`. Jangan pernah membuatnya ulang dari notebook: pada 10 Des 2026, cara itu menghapus autentikasi API tanpa ada yang sadar.
-> - Jangan commit `.venv/`, `.env`, dataset, notebook atau file zip (sudah diatur di `.gitignore`). Kunci API hanya disimpan sebagai Secret di Hugging Face Space.
+> - Jangan commit `.venv/`, `.env`, dataset, notebook atau file zip (sudah diatur di `.gitignore`). Kunci API hanya disimpan sebagai Secret di server deploy (Variables Railway).
 
 ## 1. Permasalahan yang Diselesaikan
 
@@ -97,7 +97,7 @@ Kontrak JSON Schema resmi: [`kontrak_api/`](kontrak_api/) (salinan dari `data/ha
 | POST | `/predict/model_a` (alias `/predict`) | `X-API-Key`* | Alias kompatibilitas mundur untuk `/v1/forecast` |
 | POST | `/insight/model_a` | `X-API-Key`* | Prediksi + rekomendasi stok berbahasa Indonesia (GenAI) |
 
-*\*Autentikasi aktif otomatis bila environment variable `MODEL_A_API_KEY` diatur (wajib di produksi / Hugging Face Spaces).*
+*\*Autentikasi aktif otomatis bila environment variable `MODEL_A_API_KEY` diatur (wajib di produksi).*
 
 **Contoh request** (`POST /v1/forecast`):
 
@@ -152,7 +152,15 @@ Respons `/insight/model_a` menambahkan `insight` (teks), `insight_source` (`llm`
 
 **Kode error**: `401` (`X-API-Key` salah/hilang saat `MODEL_A_API_KEY` aktif), `422` (input tidak valid; detail error tidak memantulkan nilai input), `503` (model belum termuat). Produk dengan history tidak valid dilaporkan di array `errors` dalam format kontrak `{"product_id": "...", "code": "INVALID_HISTORY", "message": "..."}` tanpa menggagalkan seluruh request.
 
-**Integrasi Back-end**: Back-end (Supabase Edge Function) memanggil endpoint ini *server-to-server* dengan header `X-API-Key`, bukan langsung dari browser tablet.
+**Integrasi Back-end**: browser tablet tidak pernah memanggil service ini. Edge Function Supabase `run-forecast` (`supabase/functions/run-forecast/` di repo `sentra-kas`) memanggil `POST /v1/forecast` *server-to-server* dengan header `X-API-Key`:
+
+- Input diambil dari RPC server-only `forecast_history` (90 hari per produk aktif) dan dikirim per batch ≤ 500 produk.
+- Respons divalidasi terhadap kontrak. Hasilnya ditulis ke tabel `sales_predictions`, 7 baris harian per produk.
+- Bila service gagal, timeout, membalas 404/401, atau melanggar kontrak, fungsi itu memakai fallback MA7 dari database (`model_tag = 'ma7-fallback'`). Akibatnya, service yang salah konfigurasi tidak terlihat sebagai error di aplikasi: periksa `model_tag` di `sales_predictions`.
+- Pemanggilan dibatasi di sisi Supabase (bukan di service ini): tombol "Perbarui AI" paling banyak 4x per hari WITA dengan jeda 15 menit, jadwal harian paling banyak 3x. Lihat `docs/kontrak/model-a-and-git-history.md` §5a di repo `sentra-kas`.
+- Secret di Supabase Edge Functions: `MODEL_A_API_URL` (URL dasar service, tanpa `/v1/forecast`) dan `MODEL_A_API_KEY` (harus sama dengan Secret di server deploy).
+
+Analisis AI di dasbor **tidak** memakai `/insight/model_a`. Teks itu dibuat oleh Edge Function `generate-insight`, yang memanggil Gemini langsung dengan secret Supabase-nya sendiri (`GEMINI_API_KEY`, `GEMINI_MODEL`). Endpoint `/insight/model_a` tetap ada untuk demo dan penilaian fitur GenAI.
 
 ### Menjalankan secara lokal
 
@@ -165,7 +173,17 @@ uvicorn main:app --host 0.0.0.0 --port 7860
 
 ### Deployment online
 
-Gunakan `Dockerfile` yang disertakan (non-root user UID 1000, port 7860), misalnya di **Hugging Face Spaces (SDK Docker)**. Tambahkan frontmatter berikut di bagian atas `README.md` repo Space:
+Gunakan `Dockerfile` yang disertakan (non-root user UID 1000, port 7860). Kode yang di-deploy disalin dari folder ini ke repo deploy `asah-model-a`; ubah kode di sini dulu, jalankan `pytest test_api.py`, baru salin file service, `test_api.py` dan `kontrak_api/`.
+
+**Produksi saat ini: Railway.** URL dasarnya adalah nilai `MODEL_A_API_URL` di `.env.example` repo `sentra-kas`.
+
+- Deploy dari repo `asah-model-a` dengan `Dockerfile`. `CMD` memakai port tetap 7860 dan tidak membaca `$PORT`, jadi atur *target port* domain publik Railway ke 7860.
+- Atur **`MODEL_A_API_KEY`** (wajib) dan, bila `/insight/model_a` dipakai, **`GEMINI_API_KEY`** di tab *Variables* Railway. Jangan pernah menulisnya di kode atau repo.
+- Setelah deploy, cek bahwa yang berjalan adalah kode terbaru:
+  - `GET /openapi.json` harus menunjukkan `info.version` yang sama dengan `main.py` dan memuat path `/v1/forecast`.
+  - `POST /v1/forecast` tanpa header `X-API-Key` harus menjawab `401`.
+
+**Alternatif: Hugging Face Spaces (SDK Docker).** Tambahkan frontmatter berikut di bagian atas `README.md` repo Space:
 
 ```yaml
 ---
@@ -175,7 +193,7 @@ app_port: 7860
 ---
 ```
 
-Atur **`MODEL_A_API_KEY`** dan **`GEMINI_API_KEY`** di *Settings → Variables and secrets* sebagai Secret (jangan pernah ditulis di kode atau repo).
+Atur **`MODEL_A_API_KEY`** dan **`GEMINI_API_KEY`** di *Settings → Variables and secrets* sebagai Secret (jangan pernah ditulis di kode atau repo). Bila pindah host, perbarui secret `MODEL_A_API_URL` di Supabase.
 
 ## 6. Fitur Generatif AI
 
@@ -189,7 +207,7 @@ Pengamanan:
 - Kunci API lewat environment variable `GEMINI_API_KEY`, tidak disimpan di repo.
 - Jika kunci tidak ada atau API gagal/timeout, endpoint tetap menjawab dengan ringkasan template (`insight_source: "template"`).
 
-Kode: `genai_insight.py`; endpoint: `POST /insight/model_a`. Model dapat diganti lewat `GEMINI_MODEL` (default `gemini-3.5-flash-lite`, tersedia pada Free Tier Google AI Studio).
+Kode: `genai_insight.py`; endpoint: `POST /insight/model_a`. Tanpa `GEMINI_MODEL`, service memakai `gemini-2.5-flash-lite`: model teks termurah yang punya Free Tier Google AI Studio, tanpa perlu menautkan billing. Bila model itu ditolak untuk kunci API ini (HTTP 400/403/404, misalnya karena Google membatasi model 2.5 untuk proyek baru), service mencoba sekali `gemini-3.5-flash-lite`. Untuk mengganti model tanpa mengubah kode, isi `GEMINI_MODEL` dengan daftar berurutan dipisah koma (maksimal 3), misalnya `gemini-2.5-flash-lite,gemini-3.5-flash-lite`. Model berikutnya hanya dicoba bila model sebelumnya ditolak. Satu nama saja berarti tanpa cadangan. Edge Function `generate-insight` memakai aturan yang sama. Default-nya tertulis di `genai_insight.py` dan `supabase/functions/_shared/ai/insightCore.ts`, jadi ubah keduanya bersamaan.
 
 ## 7. Struktur Folder
 
