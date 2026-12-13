@@ -87,12 +87,12 @@ Model yang dibandingkan:
 
 ## 5. REST API (serving untuk Back-end)
 
-Dibangun dengan **FastAPI**. Dokumentasi interaktif tersedia di `/docs`.
+Dibangun dengan **FastAPI**. Dokumentasi interaktif (`/docs`, `/redoc`, `/openapi.json`) **mati secara bawaan**, agar bentuk API tidak terlihat publik. Untuk mengembangkan di lokal, nyalakan dengan `MODEL_A_PUBLIC_DOCS=1`; jangan isi variabel ini di Railway.
 Kontrak JSON Schema resmi: [`kontrak_api/`](kontrak_api/) (salinan dari `data/handoff/02_brief_model/kontrak_api/` di repo `sentra-kas`).
 
 | Method | Path | Auth | Fungsi |
 |---|---|---|---|
-| GET | `/health` | Publik | Status server dan `model_tag` |
+| GET | `/health` | Publik | Status server, `model_tag`, dan `version` (versi kode yang berjalan) |
 | POST | `/v1/forecast` | `X-API-Key`* | Kontrak API resmi: prediksi total 7 hari + rentang 80% |
 | POST | `/predict/model_a` (alias `/predict`) | `X-API-Key`* | Alias kompatibilitas mundur untuk `/v1/forecast` |
 | POST | `/insight/model_a` | `X-API-Key`* | Prediksi + rekomendasi stok berbahasa Indonesia (GenAI) |
@@ -166,7 +166,8 @@ Analisis AI di dasbor **tidak** memakai `/insight/model_a`. Teks itu dibuat oleh
 
 ```bash
 pip install -r requirements.txt
-export MODEL_A_API_KEY=$(openssl rand -hex 24)  # opsional saat dev lokal, WAJIB di produksi
+export MODEL_A_API_KEY=$(python generate_api_key.py | cut -d" " -f3)  # opsional saat dev lokal, WAJIB di produksi
+export MODEL_A_PUBLIC_DOCS=1                    # opsional: buka /docs di lokal
 export GEMINI_API_KEY=""                        # opsional; kosong -> fallback ringkasan template
 uvicorn main:app --host 0.0.0.0 --port 7860
 ```
@@ -180,7 +181,7 @@ Gunakan `Dockerfile` yang disertakan (non-root user UID 1000, port 7860). Kode y
 - Deploy dari repo `asah-model-a` dengan `Dockerfile`. `CMD` memakai port tetap 7860 dan tidak membaca `$PORT`, jadi atur *target port* domain publik Railway ke 7860.
 - Atur **`MODEL_A_API_KEY`** (wajib) dan, bila `/insight/model_a` dipakai, **`GEMINI_API_KEY`** di tab *Variables* Railway. Jangan pernah menulisnya di kode atau repo.
 - Setelah deploy, cek bahwa yang berjalan adalah kode terbaru:
-  - `GET /openapi.json` harus menunjukkan `info.version` yang sama dengan `main.py` dan memuat path `/v1/forecast`.
+  - `GET /health` harus menunjukkan `version` yang sama dengan `API_VERSION` di `main.py`. `/docs` dan `/openapi.json` harus membalas `404`.
   - `POST /v1/forecast` tanpa header `X-API-Key` harus menjawab `401`.
 
 **Alternatif: Hugging Face Spaces (SDK Docker).** Tambahkan frontmatter berikut di bagian atas `README.md` repo Space:
