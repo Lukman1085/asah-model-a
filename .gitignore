@@ -1,1 +1,22 @@
-.env*
+# Virtual environment & cache Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Rahasia: MODEL_A_API_KEY / GEMINI_API_KEY hanya di Secret Hugging Face Space
+.env
+.env.*
+
+# Artefak pelatihan & paket (sumber kebenarannya repo sentra-kas)
+catboost_info/
+*.zip
+*.ipynb
+dataset/
+prediksi_*.csv
+
+# File cadangan editor & OS
+*~
+.DS_Store
+Thumbs.db

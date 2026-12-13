@@ -1,56 +1,106 @@
 # ============================================================
 # Endpoint inferensi Model A: menerima history qty harian per produk,
 # fitur dihitung oleh modul yang SAMA dengan pelatihan (sentra_features.py), tanpa akses database.
-#   POST /predict/model_a  -> prediksi total 7 hari + rentang 80%
+#   POST /v1/forecast      -> kontrak API resmi (alias: /predict/model_a, /predict)
 #   POST /insight/model_a  -> prediksi + rekomendasi stok berbahasa Indonesia (GenAI)
 # ============================================================
+from contextlib import asynccontextmanager
 import datetime as dt
+import hmac
+import logging
 import math
 import os
+from pathlib import Path
 from typing import List, Optional
 
 import joblib
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import sentra_features as sf
 from genai_insight import generate_insight
 
+logger = logging.getLogger("sentra_kas.model_a")
+logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
+
+DEFAULT_BUNDLE_PATH = Path(__file__).resolve().parent / "deployed_models_a" / "model_a_bundle.pkl"
+bundle = None
+
+
+def load_bundle(path: Optional[str] = None):
+    target = path or os.environ.get("MODEL_A_BUNDLE") or str(DEFAULT_BUNDLE_PATH)
+    loaded = joblib.load(target)
+    logger.info("Model A berhasil dimuat: %s", loaded.get("model_tag"))
+    return loaded
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global bundle
+    if bundle is None:
+        try:
+            bundle = load_bundle()
+        except Exception as exc:
+            logger.error("Gagal memuat bundle model: %s", type(exc).__name__)
+    if not os.environ.get("MODEL_A_API_KEY"):
+        logger.warning("MODEL_A_API_KEY belum diatur; endpoint inferensi berjalan tanpa autentikasi.")
+    yield
+
+
 app = FastAPI(
     title="Sentra Kas Forecasting API (Model A)",
     description="Prediksi total unit terjual per produk 7 hari ke depan + rentang 80% + rekomendasi stok GenAI",
-    version="2.1.0"
+    version="2.2.0",
+    lifespan=lifespan,
 )
 
-BUNDLE_PATH = os.environ.get("MODEL_A_BUNDLE", "deployed_models_a/model_a_bundle.pkl")
-bundle = None
-try:
-    bundle = joblib.load(BUNDLE_PATH)      # dimuat sekali saat startup
-    print("Model A berhasil dimuat:", bundle["model_tag"])
-except Exception as e:
-    print(f"Gagal memuat model: {str(e)}")
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(_request, exc: RequestValidationError):
+    """422 tanpa memantulkan nilai input (bawaan FastAPI menyalin `input`, bisa ratusan KB)."""
+    detail = [{"loc": e.get("loc"), "type": e.get("type"), "msg": e.get("msg")} for e in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": detail})
+
+
+def verify_api_key(x_api_key: Optional[str] = Header(default=None, alias="X-API-Key")) -> None:
+    """Wajibkan header X-API-Key bila env MODEL_A_API_KEY dikonfigurasi (server-to-server)."""
+    expected = os.environ.get("MODEL_A_API_KEY")
+    if not expected:
+        return
+    if not x_api_key or not hmac.compare_digest(x_api_key, expected):
+        raise HTTPException(status_code=401, detail="API key tidak valid atau tidak disertakan")
+
+
+# Batas panjang teks mengikuti kontrak (model_a_request.schema.json: request_id <= 64, product_id = UUID).
+# Teks bebas yang masuk ke prompt GenAI dibatasi agar request tidak bisa membengkakkan prompt/respons.
+ID_MAX_LEN = 64
+NAME_MAX_LEN = 120
+SHORT_MAX_LEN = 32
 
 
 class SeriesItem(BaseModel):
-    product_id: str
-    product_name: Optional[str] = None       # opsional; hanya dipakai untuk teks insight
+    product_id: str = Field(min_length=1, max_length=ID_MAX_LEN)
+    product_name: Optional[str] = Field(default=None, max_length=NAME_MAX_LEN)  # hanya untuk teks insight
     history: List[Optional[float]]
-    first_sale_date: Optional[str] = None
-    category: Optional[str] = None
-    demand_group: Optional[str] = None
+    first_sale_date: Optional[str] = Field(default=None, max_length=SHORT_MAX_LEN)
+    category: Optional[str] = Field(default=None, max_length=SHORT_MAX_LEN)
+    demand_group: Optional[str] = Field(default=None, max_length=SHORT_MAX_LEN)
 
 
 class PredictRequest(BaseModel):
-    request_id: str
-    as_of_date: str
+    request_id: str = Field(min_length=1, max_length=ID_MAX_LEN)
+    as_of_date: str = Field(max_length=SHORT_MAX_LEN)
     horizon_days: int = 7
+    timezone: Optional[str] = Field(default="Asia/Makassar", max_length=SHORT_MAX_LEN)
+    target: Optional[str] = Field(default="quantity", max_length=SHORT_MAX_LEN)
     series: List[SeriesItem]
 
 
 class InsightRequest(PredictRequest):
-    store_name: Optional[str] = None
+    store_name: Optional[str] = Field(default=None, max_length=NAME_MAX_LEN)
 
 
 @app.get("/")
@@ -65,9 +115,13 @@ def health():
     return {"status": "ok", "model_tag": bundle["model_tag"]}
 
 
-def _ok(point, lower, upper):
+def _ok(point: float, lower: float, upper: float) -> bool:
     v = (point, lower, upper)
     return all(math.isfinite(x) for x in v) and 0 <= lower <= point <= upper
+
+
+def _item_error(product_id: str, message: str, code: str = "INVALID_HISTORY") -> dict:
+    return {"product_id": product_id, "code": code, "message": message}
 
 
 def _forecast(req: PredictRequest):
@@ -86,18 +140,22 @@ def _forecast(req: PredictRequest):
     errors, valid_items, hists, ages, jasa, groups = [], [], [], [], [], []
     for it in req.series:
         h = it.history
-        if not (1 <= len(h) <= sf.MAX_HIST) or any(x is None or not math.isfinite(x) or x < 0 for x in h):
-            errors.append({"product_id": it.product_id, "error": "history harus 1-90 angka >= 0 (tanpa null/NaN)"})
+        if not (1 <= len(h) <= sf.MAX_HIST) or any(
+            x is None or not math.isfinite(x) or x < 0 or x > sf.MAX_DAILY_QTY for x in h
+        ):
+            errors.append(_item_error(
+                it.product_id, f"history harus 1-{sf.MAX_HIST} angka 0..{sf.MAX_DAILY_QTY:,.0f} (tanpa null/NaN)"
+            ))
             continue
         age = float("nan")
         if it.first_sale_date:
             try:
                 age = float((as_of - dt.date.fromisoformat(it.first_sale_date)).days)
             except ValueError:
-                errors.append({"product_id": it.product_id, "error": "first_sale_date harus YYYY-MM-DD atau null"})
+                errors.append(_item_error(it.product_id, "first_sale_date harus YYYY-MM-DD atau null"))
                 continue
             if age < 0:
-                errors.append({"product_id": it.product_id, "error": "first_sale_date setelah as_of_date"})
+                errors.append(_item_error(it.product_id, "first_sale_date setelah as_of_date"))
                 continue
         valid_items.append(it)
         hists.append(h)
@@ -113,7 +171,7 @@ def _forecast(req: PredictRequest):
         days = [(as_of + dt.timedelta(days=i + 1)).isoformat() for i in range(sf.H)]
         for i, it in enumerate(valid_items):
             point, lower, upper = float(P.point[i]), float(P.lower[i]), float(P.upper[i])
-            method, warnings = P.method[i], []
+            method, warnings = str(P.method[i]), []
             if not _ok(point, lower, upper):       # respons tidak valid -> MA7 murni
                 point = round(float(F.qty_7d[i]), 2)
                 lower, upper = round(max(0.0, point - 1), 2), round(point + 1, 2)
@@ -122,10 +180,11 @@ def _forecast(req: PredictRequest):
                 warnings.append("INSUFFICIENT_HISTORY")
             if bool(P.clipped[i]):
                 warnings.append("CLIPPED")
-            per = round(point / sf.H, 2)
-            daily_pts = [per] * (sf.H - 1) + [round(point - per * (sf.H - 1), 2)]
-            daily = [{"date": d, "point": p, "lower": round(lower / sf.H, 2), "upper": round(upper / sf.H, 2)}
-                     for d, p in zip(days, daily_pts)]
+            daily_bands = sf.allocate_daily(point, lower, upper, sf.H)
+            daily = [
+                {"date": d, "point": p_d, "lower": lo_d, "upper": hi_d}
+                for d, (p_d, lo_d, hi_d) in zip(days, daily_bands)
+            ]
             results.append({
                 "product_id": it.product_id,
                 "total": {"point": round(point, 2), "lower": round(lower, 2), "upper": round(upper, 2)},
@@ -147,14 +206,15 @@ def _envelope(req: PredictRequest):
     }
 
 
-@app.post("/predict")
-@app.post("/predict/model_a")
+@app.post("/v1/forecast", dependencies=[Depends(verify_api_key)])
+@app.post("/predict/model_a", dependencies=[Depends(verify_api_key)])
+@app.post("/predict", dependencies=[Depends(verify_api_key)])
 def predict(req: PredictRequest):
     results, errors = _forecast(req)
     return {**_envelope(req), "predictions": results, "errors": errors}
 
 
-@app.post("/insight/model_a")
+@app.post("/insight/model_a", dependencies=[Depends(verify_api_key)])
 def insight(req: InsightRequest):
     """Prediksi + rekomendasi stok berbahasa Indonesia dari model GenAI (fallback ke template bila API gagal)."""
     results, errors = _forecast(req)

@@ -8,6 +8,9 @@ import pandas as pd
 
 H = 7
 MAX_HIST = 90
+# Batas qty harian per produk; selaras dengan MAX_LINE_QUANTITY aplikasi (src/utils/currency.ts).
+# Mencegah overflow (inf) pada penjumlahan fitur yang membuat respons JSON gagal (HTTP 500).
+MAX_DAILY_QTY = 9_999_999.0
 GROUPS = ["laris", "sedang", "jarang"]
 # 14 fitur: kelompok yang terbukti membantu (frekuensi, volume, TSB, tren, produk) + volume terkini (netral).
 # Dibuang sesuai brief: store_* (proksi rezim tren & tidak ada di request), wk_std_8w (merugikan),
@@ -124,3 +127,25 @@ def predict_bundle(b, F, groups):
     out = pd.DataFrame({"point": np.round(point, 2), "lower": np.round(lower, 2), "upper": np.round(upper, 2),
                         "method": method, "clipped": clipped, "insufficient": F["insufficient"].values})
     return out
+
+
+def allocate_daily(point: float, lower: float, upper: float, horizon: int = H) -> list[tuple[float, float, float]]:
+    """Bagi total (point, lower, upper) ke `horizon` hari dalam presisi 2 desimal (sen).
+
+    Memakai identitas Hermite `(total_cents + k) // horizon` agar:
+    - jumlah harian == total persis (0 drift),
+    - tidak pernah menghasilkan angka negatif, dan
+    - 0 <= daily_lower <= daily_point <= daily_upper terjaga pada setiap hari.
+    """
+    if horizon <= 0:
+        raise ValueError("horizon harus >= 1")
+    lo_c = max(0, int(round(lower * 100)))
+    pt_c = max(lo_c, int(round(point * 100)))
+    hi_c = max(pt_c, int(round(upper * 100)))
+    return [
+        (((pt_c + k) // horizon) / 100.0,
+         ((lo_c + k) // horizon) / 100.0,
+         ((hi_c + k) // horizon) / 100.0)
+        for k in range(horizon)
+    ]
+
