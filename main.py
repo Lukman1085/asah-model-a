@@ -50,11 +50,23 @@ async def lifespan(_app: FastAPI):
     yield
 
 
+API_VERSION = "2.3.0"
+
+
+def _public_docs_enabled() -> bool:
+    """/docs, /redoc dan /openapi.json hanya aktif bila MODEL_A_PUBLIC_DOCS=1 (mis. saat pengembangan lokal)."""
+    return os.environ.get("MODEL_A_PUBLIC_DOCS", "").strip().lower() in {"1", "true", "yes"}
+
+
+_DOCS = _public_docs_enabled()
 app = FastAPI(
     title="Sentra Kas Forecasting API (Model A)",
     description="Prediksi total unit terjual per produk 7 hari ke depan + rentang 80% + rekomendasi stok GenAI",
-    version="2.2.0",
+    version=API_VERSION,
     lifespan=lifespan,
+    docs_url="/docs" if _DOCS else None,
+    redoc_url="/redoc" if _DOCS else None,
+    openapi_url="/openapi.json" if _DOCS else None,
 )
 
 
@@ -105,14 +117,14 @@ class InsightRequest(PredictRequest):
 
 @app.get("/")
 def index():
-    return {"status": "Server berjalan dengan baik! Silakan akses dokumen API di /docs"}
+    return {"status": "ok", "version": API_VERSION}
 
 
 @app.get("/health")
 def health():
     if bundle is None:
-        return JSONResponse(status_code=503, content={"status": "loading", "model_tag": None})
-    return {"status": "ok", "model_tag": bundle["model_tag"]}
+        return JSONResponse(status_code=503, content={"status": "loading", "model_tag": None, "version": API_VERSION})
+    return {"status": "ok", "model_tag": bundle["model_tag"], "version": API_VERSION}
 
 
 def _ok(point: float, lower: float, upper: float) -> bool:

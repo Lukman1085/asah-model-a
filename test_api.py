@@ -126,6 +126,24 @@ def test_api_key_auth_enforced_when_configured(client, monkeypatch):
     assert client.post("/v1/forecast", json=payload, headers={"X-API-Key": token}).status_code == 200
 
 
+def test_public_docs_closed_by_default(client):
+    # Bentuk API tidak dipamerkan di produksi; versi dicek lewat /health.
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(path).status_code == 404
+    health = client.get("/health").json()
+    assert health["version"] == api_main.API_VERSION
+
+
+def test_public_docs_flag(monkeypatch):
+    monkeypatch.delenv("MODEL_A_PUBLIC_DOCS", raising=False)
+    assert api_main._public_docs_enabled() is False
+    for value in ("1", "true", "YES"):
+        monkeypatch.setenv("MODEL_A_PUBLIC_DOCS", value)
+        assert api_main._public_docs_enabled() is True
+    monkeypatch.setenv("MODEL_A_PUBLIC_DOCS", "0")
+    assert api_main._public_docs_enabled() is False
+
+
 def test_insight_skips_gemini_when_all_items_invalid(client, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "g" * 24)
 
