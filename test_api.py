@@ -147,7 +147,7 @@ def test_insight_skips_gemini_when_all_items_invalid(client, monkeypatch):
     assert body["errors"][0]["code"] == "INVALID_HISTORY"
 
 
-def test_genai_uses_gemini_35_flash_lite_without_temperature_and_skips_thought(monkeypatch):
+def test_genai_uses_gemini_25_flash_lite_without_temperature_and_skips_thought(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "g" * 24)
     monkeypatch.delenv("GEMINI_MODEL", raising=False)
     captured = {}
@@ -179,10 +179,57 @@ def test_genai_uses_gemini_35_flash_lite_without_temperature_and_skips_thought(m
         store_name="Bugis Petshop",
     )
     assert out["source"] == "llm"
-    assert out["model"] == "gemini-3.5-flash-lite"
-    assert "gemini-3.5-flash-lite:generateContent" in captured["url"]
+    assert out["model"] == "gemini-2.5-flash-lite"
+    assert "gemini-2.5-flash-lite:generateContent" in captured["url"]
     assert "temperature" not in captured["json"]["generationConfig"]
     assert out["insight"] == "Prioritaskan stok Pakan Kucing minggu depan."
+
+
+def test_genai_falls_back_to_35_flash_lite_when_default_model_unavailable(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "g" * 24)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    urls = []
+
+    class _Resp:
+        def __init__(self, status):
+            self.status_code = status
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise genai_insight.requests.HTTPError(f"HTTP {self.status_code}")
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": "Stok aman."}]}}]}
+
+    def _fake_post(url, *, headers, json, timeout):
+        urls.append(url)
+        return _Resp(404 if "gemini-2.5-flash-lite" in url else 200)
+
+    monkeypatch.setattr(genai_insight.requests, "post", _fake_post)
+    out = genai_insight.generate_insight(
+        [{"name": "Pakan Kucing", "point": 12.0, "lower": 8.0, "upper": 18.0, "method": "model", "warnings": []}]
+    )
+    assert out == {"insight": "Stok aman.", "source": "llm", "model": "gemini-3.5-flash-lite", "note": None}
+    assert len(urls) == 2
+
+    # GEMINI_MODEL eksplisit dihormati: tanpa fallback
+    urls.clear()
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
+    out = genai_insight.generate_insight(
+        [{"name": "Pakan Kucing", "point": 12.0, "lower": 8.0, "upper": 18.0, "method": "model", "warnings": []}]
+    )
+    assert out["source"] == "template"
+    assert len(urls) == 1
+
+
+def test_genai_model_list_from_env(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", " gemini-3.5-flash-lite , bad model,gemini-3.5-flash-lite,gemini-x ")
+    assert genai_insight._model_candidates() == ["gemini-3.5-flash-lite", "gemini-x"]
+    monkeypatch.setenv("GEMINI_MODEL", "m1,m2,m3,m4")
+    assert len(genai_insight._model_candidates()) == genai_insight.MAX_GEMINI_MODELS
+    monkeypatch.setenv("GEMINI_MODEL", " , ")
+    assert genai_insight._model_candidates() == [genai_insight.DEFAULT_GEMINI_MODEL,
+                                                 genai_insight.GEMINI_FALLBACK_MODEL]
 
 
 

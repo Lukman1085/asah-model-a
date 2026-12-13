@@ -3,7 +3,11 @@ Fitur GenAI Sentra-Kas: mengubah hasil prediksi Model A (angka) menjadi rekomend
 berbahasa Indonesia yang mudah dibaca pemilik toko, memakai API model proprietary (Google Gemini).
 
 - Kunci API dibaca dari environment variable GEMINI_API_KEY (JANGAN ditulis di kode / README / repo).
-- Model dapat diganti lewat GEMINI_MODEL (default di bawah).
+- Model diatur lewat GEMINI_MODEL: daftar berurutan dipisah koma (mis. "gemini-2.5-flash-lite,
+  gemini-3.5-flash-lite"), maksimal MAX_GEMINI_MODELS. Model berikutnya hanya dicoba bila model
+  sebelumnya ditolak untuk kunci ini (HTTP 400/403/404). Tanpa GEMINI_MODEL dipakai model Free Tier
+  termurah (DEFAULT_GEMINI_MODEL) lalu GEMINI_FALLBACK_MODEL. Aturan sama dengan Edge Function
+  generate-insight di repo sentra-kas (supabase/functions/_shared/ai/insightCore.ts).
 - Bila kunci tidak ada atau panggilan gagal, dipakai ringkasan berbasis template agar endpoint tetap berfungsi.
 """
 import os
@@ -12,7 +16,10 @@ import re
 import requests
 
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"   # Free Tier, tarif berbayar termurah (cek Des 2026)
+GEMINI_FALLBACK_MODEL = "gemini-3.5-flash-lite"  # Free Tier, untuk proyek yang tidak diberi akses model 2.5
+_MODEL_UNAVAILABLE_STATUS = {400, 403, 404}
+MAX_GEMINI_MODELS = 3
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 MAX_PRODUCTS = 20      # batasi ukuran prompt: ambil produk dengan prediksi terbesar
 TIMEOUT_S = 20
@@ -30,9 +37,15 @@ SYSTEM_PROMPT = (
 )
 
 
-def _resolve_model() -> str:
-    raw = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
-    return raw if _MODEL_RE.fullmatch(raw) else DEFAULT_GEMINI_MODEL
+def _model_candidates() -> list:
+    models = []
+    for part in os.environ.get("GEMINI_MODEL", "").split(","):
+        name = part.strip()
+        if name and _MODEL_RE.fullmatch(name) and name not in models:
+            models.append(name)
+    if not models:
+        return [DEFAULT_GEMINI_MODEL, GEMINI_FALLBACK_MODEL]
+    return models[:MAX_GEMINI_MODELS]
 
 
 def _clean(name, n=60):
@@ -94,21 +107,27 @@ def generate_insight(preds, store_name=None):
     if not key:
         return {"insight": template_insight(preds), "source": "template", "model": None,
                 "note": "GEMINI_API_KEY belum diatur; memakai ringkasan template."}
-    model_name = _resolve_model()
     body = {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
         "contents": [{"role": "user", "parts": [{"text": build_prompt(preds, store_name)}]}],
         "generationConfig": {"maxOutputTokens": 2048},
     }
-    try:
-        r = requests.post(GEMINI_URL.format(model=model_name),
-                          headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                          json=body, timeout=TIMEOUT_S)
-        r.raise_for_status()
-        text = _extract_text(r.json())
-        if not text:
-            raise ValueError("respons kosong")
-        return {"insight": text, "source": "llm", "model": model_name, "note": None}
-    except Exception as e:      # jangan bocorkan detail/kunci; cukup jenis error
-        return {"insight": template_insight(preds), "source": "template", "model": None,
-                "note": f"Panggilan Gemini gagal ({type(e).__name__}); memakai ringkasan template."}
+    candidates = _model_candidates()
+    for i, model_name in enumerate(candidates):
+        try:
+            r = requests.post(GEMINI_URL.format(model=model_name),
+                              headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+                              json=body, timeout=TIMEOUT_S)
+            status = getattr(r, "status_code", 200)
+            if status in _MODEL_UNAVAILABLE_STATUS and i + 1 < len(candidates):
+                continue        # model tidak tersedia untuk kunci ini -> coba model berikutnya
+            r.raise_for_status()
+            text = _extract_text(r.json())
+            if not text:
+                raise ValueError("respons kosong")
+            return {"insight": text, "source": "llm", "model": model_name, "note": None}
+        except Exception as e:      # jangan bocorkan detail/kunci; cukup jenis error
+            return {"insight": template_insight(preds), "source": "template", "model": None,
+                    "note": f"Panggilan Gemini gagal ({type(e).__name__}); memakai ringkasan template."}
+    return {"insight": template_insight(preds), "source": "template", "model": None,
+            "note": "Tidak ada model Gemini yang tersedia; memakai ringkasan template."}
