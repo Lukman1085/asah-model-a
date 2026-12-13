@@ -5,7 +5,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
-# Rahasia: MODEL_A_API_KEY / GEMINI_API_KEY hanya di Secret Hugging Face Space
+# Rahasia: MODEL_A_API_KEY / GEMINI_API_KEY hanya di Variables Railway (server deploy)
 .env
 .env.*
 
