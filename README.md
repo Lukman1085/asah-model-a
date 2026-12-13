@@ -157,7 +157,7 @@ Respons `/insight/model_a` menambahkan `insight` (teks), `insight_source` (`llm`
 - Input diambil dari RPC server-only `forecast_history` (90 hari per produk aktif) dan dikirim per batch ≤ 500 produk.
 - Respons divalidasi terhadap kontrak. Hasilnya ditulis ke tabel `sales_predictions`, 7 baris harian per produk.
 - Bila service gagal, timeout, membalas 404/401, atau melanggar kontrak, fungsi itu memakai fallback MA7 dari database (`model_tag = 'ma7-fallback'`). Akibatnya, service yang salah konfigurasi tidak terlihat sebagai error di aplikasi: periksa `model_tag` di `sales_predictions`.
-- Pemanggilan dibatasi di sisi Supabase (bukan di service ini): tombol "Perbarui AI" paling banyak 4x per hari WITA dengan jeda 15 menit, jadwal harian paling banyak 3x. Lihat `docs/kontrak/model-a-and-git-history.md` §5a di repo `sentra-kas`.
+- Pemanggilan dibatasi di sisi Supabase (bukan di service ini): tombol "Perbarui AI" paling banyak 4x per hari WITA dengan jeda 15 menit, jadwal harian paling banyak 3x. Lihat `docs/kontrak/ai-backend.md` di repo `sentra-kas`.
 - Secret di Supabase Edge Functions: `MODEL_A_API_URL` (URL dasar service, tanpa `/v1/forecast`) dan `MODEL_A_API_KEY` (harus sama dengan Secret di server deploy).
 
 Analisis AI di dasbor **tidak** memakai `/insight/model_a`. Teks itu dibuat oleh Edge Function `generate-insight`, yang memanggil Gemini langsung dengan secret Supabase-nya sendiri (`GEMINI_API_KEY`, `GEMINI_MODEL`). Endpoint `/insight/model_a` tetap ada untuk demo dan penilaian fitur GenAI.
