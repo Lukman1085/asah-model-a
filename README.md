@@ -2,9 +2,9 @@
 
 > [!WARNING]
 > **Baca dulu sebelum mengubah folder ini atau melakukan push ke `main`.**
-> - Repo ini **hanya untuk deploy**. Sumber kebenaran kode, notebook, dataset dan kontrak API adalah folder `model/sentra_kas_model_a/` di repo `sentra-kas`. Ubah kode di sana dulu (beserta testnya), lalu salin file service ke repo ini. Jangan mengubah repo ini sendirian, supaya kedua salinan tidak berbeda.
 > - Ubah `main.py`, `genai_insight.py`, `sentra_features.py`, `requirements.txt` dan `Dockerfile` **langsung di file-nya**, lalu jalankan `pytest test_api.py`. Jangan pernah membuatnya ulang dari notebook: pada 10 Des 2026, cara itu menghapus autentikasi API tanpa ada yang sadar.
-> - Jangan commit `.venv/`, `.env`, dataset, notebook atau file zip (sudah diatur di `.gitignore`). Kunci API hanya disimpan sebagai Secret di server deploy (Variables Railway).
+> - Riwayat `main` ditulis ulang pada 11 Des 2026 untuk membuang `.venv`. Jalankan `git branch -a --contains 433d798c`. Kalau ada branch yang tercantum, branch itu masih memuat riwayat lama: reset dulu sebelum pull atau push supaya `.venv` (±55 MB) tidak masuk lagi.
+> - Daftar tindakan tim yang masih terbuka beserta pemiliknya ada di [`docs/kontrak/model-a-and-git-history.md`](../../docs/kontrak/model-a-and-git-history.md) §4.
 
 ## 1. Permasalahan yang Diselesaikan
 
@@ -58,7 +58,7 @@ Hasil perbandingan dari [`hasil_perbandingan_model.md`](hasil_perbandingan_model
 | **LightGBM Poisson + kalibrasi (FINAL)** | **15.09** | **47.78** | **96.67** | **7.02** | **-12.08** |
 | XGBoost | 16.83 | 76.59 | 107.84 | 37.44 | -0.92 |
 | MA7 (pembanding) | 16.98 | 50.38 | 108.75 | 12.13 | 0 |
-| Poisson on Ratio | 19.60 | 60.76 | 125.55 | 69.09 | 16.80 |
+| Poisson on Ratio | 19.38 | 60.16 | 124.19 | 67.08 | 15.43 |
 | LightGBM (baseline) | 22.83 | 40.58 | 146.24 | 86.08 | 37.49 |
 
 Model yang dibandingkan:
@@ -85,10 +85,43 @@ Model yang dibandingkan:
 4. **Memberi ketidakpastian.** Rentang 80% per produk, yang tidak dihasilkan model baseline.
 5. **Ringan.** Bundle < 200 KB, waktu inferensi 1.275 produk ≈ 0,02 detik.
 
+### Hasil pada split test (evaluasi akhir, sekali jalan)
+
+Split test disisihkan sejak awal dan dievaluasi **sekali**, setelah model final dipilih: `RUN_TEST_FINAL = True` di bagian 4.5 notebook, dengan skrip resmi `evaluate.py a-split --split test`. Ada 7.650 baris dari 6 origin (24-08-2026 s/d 28-09-2026). Prediksi per baris: [`prediksi_test.csv`](prediksi_test.csv).
+
+| Metrik (test) | Model final | MA7 |
+|---|---|---|
+| MAE | 8,73 unit | 10,41 unit |
+| WAPE | 112,49% | 134,15% (perbaikan +16,1%) |
+| Bias | −2,71% | +14,50% |
+| Cakupan rentang 80% | 91,4% (target 75–90%) | – |
+
+Per kelompok permintaan dan kategori:
+
+| Strata | Baris | WAPE model | WAPE MA7 | Bias model | Bias MA7 |
+|:---|---:|---:|---:|---:|---:|
+| laris | 540 | 55,56% | 75,78% | −6,11% | +9,45% |
+| sedang | 6.696 | 159,45% | 182,93% | −0,53% | +18,57% |
+| jarang (memakai MA7) | 414 | 199,76% | 199,76% | +25,66% | +25,66% |
+| Barang | 7.320 | 110,85% | 132,84% | −3,17% | +14,65% |
+| Jasa | 330 | 149,95% | 164,02% | +7,71% | +10,95% |
+
+Status kriteria: **3 dari 5 lulus**.
+
+| Kriteria | Status | Keterangan |
+|---|---|---|
+| Laporan akhir | Lulus | WAPE model 112,49% tidak lebih buruk dari MA7 134,15% |
+| K2 | Lulus | Tidak ada strata yang lebih buruk dari MA7 |
+| K3 | Lulus | \|bias\| 2,71% ≤ 5% |
+| K4 | Gagal | Bias kelompok jarang +25,7%, melewati batas 20% (batas laris dan sedang 10%). Kelompok ini memakai MA7, jadi bias tersebut berasal dari MA7. |
+| K5 | Gagal | Cakupan rentang 80% sebesar 91,4%, di atas target 75–90% |
+
+K1 hanya sebagai acuan di split ini (perbaikan +16,1% vs MA7); K1 resmi dinilai di mode `a-backtest`.
+
 ## 5. REST API (serving untuk Back-end)
 
 Dibangun dengan **FastAPI**. Dokumentasi interaktif (`/docs`, `/redoc`, `/openapi.json`) **mati secara bawaan**, agar bentuk API tidak terlihat publik. Untuk mengembangkan di lokal, nyalakan dengan `MODEL_A_PUBLIC_DOCS=1`; jangan isi variabel ini di Railway.
-Kontrak JSON Schema resmi: [`kontrak_api/`](kontrak_api/) (salinan dari `data/handoff/02_brief_model/kontrak_api/` di repo `sentra-kas`).
+Kontrak JSON Schema resmi: [`data/handoff/02_brief_model/kontrak_api/`](../../data/handoff/02_brief_model/kontrak_api/).
 
 | Method | Path | Auth | Fungsi |
 |---|---|---|---|
@@ -157,7 +190,7 @@ Respons `/insight/model_a` menambahkan `insight` (teks), `insight_source` (`llm`
 - Input diambil dari RPC server-only `forecast_history` (90 hari per produk aktif) dan dikirim per batch ≤ 500 produk.
 - Respons divalidasi terhadap kontrak. Hasilnya ditulis ke tabel `sales_predictions`, 7 baris harian per produk.
 - Bila service gagal, timeout, membalas 404/401, atau melanggar kontrak, fungsi itu memakai fallback MA7 dari database (`model_tag = 'ma7-fallback'`). Akibatnya, service yang salah konfigurasi tidak terlihat sebagai error di aplikasi: periksa `model_tag` di `sales_predictions`.
-- Pemanggilan dibatasi di sisi Supabase (bukan di service ini): tombol "Perbarui AI" paling banyak 4x per hari WITA dengan jeda 15 menit, jadwal harian paling banyak 3x. Lihat `docs/kontrak/ai-backend.md` di repo `sentra-kas`.
+- Pemanggilan dibatasi di sisi Supabase (bukan di service ini): tombol "Perbarui AI" paling banyak 4x per hari WITA dengan jeda 15 menit, jadwal harian paling banyak 3x. Lihat `docs/kontrak/ai-backend.md`.
 - Secret di Supabase Edge Functions: `MODEL_A_API_URL` (URL dasar service, tanpa `/v1/forecast`) dan `MODEL_A_API_KEY` (harus sama dengan Secret di server deploy).
 
 Analisis AI di dasbor **tidak** memakai `/insight/model_a`. Teks itu dibuat oleh Edge Function `generate-insight`, yang memanggil Gemini langsung dengan secret Supabase-nya sendiri (`GEMINI_API_KEY`, `GEMINI_MODEL`). Endpoint `/insight/model_a` tetap ada untuk demo dan penilaian fitur GenAI.
@@ -165,6 +198,7 @@ Analisis AI di dasbor **tidak** memakai `/insight/model_a`. Teks itu dibuat oleh
 ### Menjalankan secara lokal
 
 ```bash
+cd model/sentra_kas_model_a
 pip install -r requirements.txt
 export MODEL_A_API_KEY=$(python generate_api_key.py | cut -d" " -f3)  # opsional saat dev lokal, WAJIB di produksi
 export MODEL_A_PUBLIC_DOCS=1                    # opsional: buka /docs di lokal
@@ -213,12 +247,12 @@ Kode: `genai_insight.py`; endpoint: `POST /insight/model_a`. Tanpa `GEMINI_MODEL
 ## 7. Struktur Folder
 
 ```text
-asah-model-a/          # notebook, dataset & prediksi evaluasi ada di repo sentra-kas
+model/sentra_kas_model_a/
+├── CAPSTONE_PROJECT_ASAH_2026_REVISI_V1.ipynb  # eksperimen, pelatihan, evaluasi, inferensi
 ├── sentra_features.py                          # fitur, prediksi, & alokasi harian deterministik
 ├── genai_insight.py                            # fitur GenAI (Gemini) + fallback template
 ├── main.py                                     # FastAPI (/v1/forecast, /predict/model_a, /insight/model_a)
 ├── test_api.py                                 # pengujian unit & kontrak API (pytest)
-├── kontrak_api/                                # JSON Schema & contoh request/response
 ├── requirements.txt
 ├── Dockerfile
 ├── .dockerignore
